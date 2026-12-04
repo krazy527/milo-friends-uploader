@@ -1,6 +1,7 @@
 """
 Milo & Friends — Automated Google Drive -> YouTube Uploader
 Runs headless on GitHub Actions (free tier) or any local machine.
+Uses separate Drive and YouTube OAuth tokens (required by Google OAuth policy).
 """
 
 import io
@@ -27,10 +28,11 @@ PRIVACY_STATUS = os.environ.get("YT_PRIVACY_STATUS", "public")  # public | unlis
 MADE_FOR_KIDS = True
 CATEGORY_ID = "1"  # 1 = Film & Animation
 
-SCOPES = [
+DRIVE_SCOPES = [
     "https://www.googleapis.com/auth/drive.readonly",
     "https://www.googleapis.com/auth/drive.file",
-    "https://www.googleapis.com/auth/youtube.upload",
+]
+YT_SCOPES = [
     "https://www.googleapis.com/auth/youtube",
 ]
 
@@ -39,15 +41,15 @@ DOWNLOAD_DIR = Path("/tmp/milo_downloads")
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def get_credentials() -> Credentials:
+def get_credentials(refresh_token_env: str, scopes: list[str]) -> Credentials:
     """Build OAuth credentials from environment variables (for GitHub Actions)."""
     client_id = os.environ.get("GOOGLE_CLIENT_ID")
     client_secret = os.environ.get("GOOGLE_CLIENT_SECRET")
-    refresh_token = os.environ.get("GOOGLE_REFRESH_TOKEN")
+    refresh_token = os.environ.get(refresh_token_env)
 
     if not all([client_id, client_secret, refresh_token]):
         raise RuntimeError(
-            "Missing GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, or GOOGLE_REFRESH_TOKEN environment variables."
+            f"Missing GOOGLE_CLIENT_ID, GOOGLE_CLIENT_SECRET, or {refresh_token_env} environment variables."
         )
 
     creds = Credentials(
@@ -56,20 +58,27 @@ def get_credentials() -> Credentials:
         token_uri="https://oauth2.googleapis.com/token",
         client_id=client_id,
         client_secret=client_secret,
-        scopes=SCOPES,
+        scopes=scopes,
     )
     creds.refresh(Request())
     return creds
 
 
 def generate_refresh_token_interactive(client_secrets_path: str = "client_secrets.json") -> None:
-    """Run once locally to obtain a refresh_token for GitHub Secrets."""
-    flow = InstalledAppFlow.from_client_secrets_file(client_secrets_path, SCOPES)
-    creds = flow.run_local_server(port=0, access_type="offline", prompt="consent")
-    print("\n=== COPY THESE TO GITHUB REPOSITORY SECRETS ===")
-    print(f"GOOGLE_CLIENT_ID     = {creds.client_id}")
-    print(f"GOOGLE_CLIENT_SECRET = {creds.client_secret}")
-    print(f"GOOGLE_REFRESH_TOKEN = {creds.refresh_token}")
+    """Run once locally to obtain separate Drive and YouTube refresh tokens."""
+    print("\n--- Step 1/2: Login to authorize Google Drive ---")
+    drive_flow = InstalledAppFlow.from_client_secrets_file(client_secrets_path, DRIVE_SCOPES)
+    drive_creds = drive_flow.run_local_server(port=0, access_type="offline", prompt="consent")
+
+    print("\n--- Step 2/2: Login to authorize YouTube ---")
+    yt_flow = InstalledAppFlow.from_client_secrets_file(client_secrets_path, YT_SCOPES)
+    yt_creds = yt_flow.run_local_server(port=0, access_type="offline", prompt="consent")
+
+    print("\n=== COPY THESE 4 SECRETS TO GITHUB REPOSITORY SECRETS ===")
+    print(f"GOOGLE_CLIENT_ID           = {drive_creds.client_id}")
+    print(f"GOOGLE_CLIENT_SECRET       = {drive_creds.client_secret}")
+    print(f"GOOGLE_DRIVE_REFRESH_TOKEN = {drive_creds.refresh_token}")
+    print(f"GOOGLE_YT_REFRESH_TOKEN    = {yt_creds.refresh_token}")
 
 
 def list_drive_children(drive, folder_id: str) -> list[dict]:
@@ -283,7 +292,6 @@ def process_episodes(drive, youtube, log_data: dict) -> bool:
             key=lambda x: x["name"],
         )
 
-        # Prefer v2 720p/1080p, then Full, then 720p
         mp4_candidates = [
             f for f in files if f["name"].lower().endswith(".mp4") and "short_" not in f["name"].lower()
         ]
@@ -321,7 +329,6 @@ def process_episodes(drive, youtube, log_data: dict) -> bool:
             thumb_local = download_drive_file(drive, thumb_file["id"], DOWNLOAD_DIR / thumb_file["name"], thumb_file["mimeType"])
             set_thumbnail(youtube, main_video_id, thumb_local)
 
-        # Add to Series Playlist
         try:
             pl_id = get_or_create_playlist(youtube, seo_meta["series"])
             youtube.playlistItems().insert(
@@ -337,7 +344,6 @@ def process_episodes(drive, youtube, log_data: dict) -> bool:
         except HttpError as err:
             print(f"  Warning: Could not add to playlist: {err}")
 
-        # Upload Shorts and link Main Video in description
         short_ids = []
         for idx, sf in enumerate(shorts_files):
             sm = seo_meta["shorts"][idx] if idx < len(seo_meta["shorts"]) else {"title": f"{seo_meta['title'][:70]} #shorts"}
@@ -395,9 +401,10 @@ def main() -> None:
         generate_refresh_token_interactive(secrets)
         return
 
-    creds = get_credentials()
-    drive = build("drive", "v3", credentials=creds)
-    youtube = build("youtube", "v3", credentials=creds)
+    drive_creds = get_credentials("GOOGLE_DRIVE_REFRESH_TOKEN", DRIVE_SCOPES)
+    yt_creds = get_credentials("GOOGLE_YT_REFRESH_TOKEN", YT_SCOPES)
+    drive = build("drive", "v3", credentials=drive_creds)
+    youtube = build("youtube", "v3", credentials=yt_creds)
 
     log_data, log_file_id = load_upload_log(drive)
     changed_ep = process_episodes(drive, youtube, log_data)

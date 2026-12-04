@@ -2,7 +2,7 @@ name: Milo & Friends Auto YouTube Uploader
 
 on:
   schedule:
-    # Runs every day at 10:30 AM IST (05:00 UTC), ~90 mins after your 9:00 AM IST episode generation
+    # Runs every day at 10:30 AM IST (05:00 UTC), uploads & schedules random publish time in 7:30-8:30 PM IST
     - cron: '0 5 * * *'
   workflow_dispatch:
 
@@ -28,4 +28,6 @@ jobs:
           GOOGLE_DRIVE_REFRESH_TOKEN: ${{ secrets.GOOGLE_DRIVE_REFRESH_TOKEN }}
           GOOGLE_YT_REFRESH_TOKEN: ${{ secrets.GOOGLE_YT_REFRESH_TOKEN }}
           YT_PRIVACY_STATUS: "public"
+          # Change window anytime in HH:MM-HH:MM (24-hour IST), e.g. "17:30-18:30" or "19:30-20:30"
+          YT_PUBLISH_WINDOW_IST: "19:30-20:30"
         run: python milo_youtube_auto_uploader.py

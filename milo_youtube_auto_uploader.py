@@ -1,7 +1,7 @@
 """
 Milo & Friends — Automated Google Drive -> YouTube Uploader
 Runs headless on GitHub Actions (free tier) or any local machine.
-Uses separate Drive and YouTube OAuth tokens + random publishAt window in IST.
+Uses separate Drive and YouTube OAuth tokens + spaced random publishAt windows in IST.
 """
 
 import io
@@ -29,6 +29,7 @@ SKIP_FOLDERS = {"Character_Sheets", "Coloring_Pages", "Compilations"}
 PRIVACY_STATUS = os.environ.get("YT_PRIVACY_STATUS", "public")  # public | unlisted | private
 # Random publish window in IST (HH:MM-HH:MM). Leave empty "" to publish immediately.
 PUBLISH_WINDOW_IST = os.environ.get("YT_PUBLISH_WINDOW_IST", "19:30-20:30")
+SHORTS_DELAY_DAYS = int(os.environ.get("YT_SHORTS_DELAY_DAYS", "1"))  # +1 day after main video
 MADE_FOR_KIDS = True
 CATEGORY_ID = "1"  # 1 = Film & Animation
 
@@ -47,7 +48,7 @@ DOWNLOAD_DIR = Path("/tmp/milo_downloads")
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
 
 
-def compute_random_publish_at(window_str: str) -> str | None:
+def compute_random_publish_at(window_str: str, days_offset: int = 0) -> str | None:
     """Return an ISO-8601 UTC publishAt string for a random minute in the IST window."""
     if not window_str or "-" not in window_str or PRIVACY_STATUS != "public":
         return None
@@ -56,17 +57,21 @@ def compute_random_publish_at(window_str: str) -> str | None:
     eh, em = map(int, end_s.split(":"))
 
     now_ist = datetime.now(IST)
-    start_dt = now_ist.replace(hour=sh, minute=sm, second=0, microsecond=0)
-    end_dt = now_ist.replace(hour=eh, minute=em, second=0, microsecond=0)
+    main_start = now_ist.replace(hour=19, minute=30, second=0, microsecond=0)
+    main_end = now_ist.replace(hour=20, minute=30, second=0, microsecond=0)
+    base_day_shift = 1 if (now_ist + timedelta(minutes=5) >= main_end) else 0
+
+    target_date = now_ist + timedelta(days=base_day_shift + days_offset)
+    start_dt = target_date.replace(hour=sh, minute=sm, second=0, microsecond=0)
+    end_dt = target_date.replace(hour=eh, minute=em, second=0, microsecond=0)
     if end_dt <= start_dt:
         end_dt += timedelta(days=1)
 
-    # If today's window has already passed (with 5-min buffer), schedule for tomorrow's window
-    if now_ist + timedelta(minutes=5) >= end_dt:
+    if now_ist + timedelta(minutes=5) > start_dt:
+        start_dt = now_ist + timedelta(minutes=5)
+    if start_dt >= end_dt:
         start_dt += timedelta(days=1)
         end_dt += timedelta(days=1)
-    elif now_ist + timedelta(minutes=5) > start_dt:
-        start_dt = now_ist + timedelta(minutes=5)
 
     total_mins = max(1, int((end_dt - start_dt).total_seconds() // 60))
     chosen_ist = start_dt + timedelta(minutes=random.randint(0, total_mins))
@@ -354,7 +359,7 @@ def process_episodes(drive, youtube, log_data: dict) -> bool:
             seo_path = download_drive_file(drive, seo_file["id"], DOWNLOAD_DIR / f"{fname}_seo.txt", seo_file["mimeType"])
             seo_meta = parse_seo_text(seo_path.read_text(encoding="utf-8"))
 
-        publish_at = compute_random_publish_at(PUBLISH_WINDOW_IST)
+        publish_at = compute_random_publish_at(PUBLISH_WINDOW_IST, days_offset=0)
         main_local = download_drive_file(drive, main_video_file["id"], DOWNLOAD_DIR / main_video_file["name"], main_video_file["mimeType"])
         main_video_id = upload_video_to_youtube(
             youtube,
@@ -392,7 +397,13 @@ def process_episodes(drive, youtube, log_data: dict) -> bool:
                 f"Watch the full story here: https://youtu.be/{main_video_id}\n\n"
                 f"Free Coloring Pages: {COLORING_FOLDER_URL}\n#shorts #kidsstory #miloandfriends"
             )
-            short_publish_at = compute_random_publish_at(PUBLISH_WINDOW_IST)
+            if idx == 0:
+                short_window, short_offset = "12:00-13:00", SHORTS_DELAY_DAYS
+            elif idx == 1:
+                short_window, short_offset = PUBLISH_WINDOW_IST, SHORTS_DELAY_DAYS
+            else:
+                short_window, short_offset = "12:00-13:00", SHORTS_DELAY_DAYS + 1
+            short_publish_at = compute_random_publish_at(short_window, days_offset=short_offset)
             sid = upload_video_to_youtube(
                 youtube,
                 short_local,
@@ -425,7 +436,7 @@ def process_compilations(drive, youtube, log_data: dict) -> bool:
             f"Enjoy this cozy Milo & Friends story compilation for kids (ages 2-6)!\n\n"
             f"Free Printable Coloring Pages: {COLORING_FOLDER_URL}"
         )
-        publish_at = compute_random_publish_at(PUBLISH_WINDOW_IST)
+        publish_at = compute_random_publish_at(PUBLISH_WINDOW_IST, days_offset=0)
         vid = upload_video_to_youtube(
             youtube,
             local_cf,

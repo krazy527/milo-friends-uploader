@@ -1,14 +1,16 @@
 """
 Milo & Friends — Automated Google Drive -> YouTube Uploader
 Runs headless on GitHub Actions (free tier) or any local machine.
-Uses separate Drive and YouTube OAuth tokens (required by Google OAuth policy).
+Uses separate Drive and YouTube OAuth tokens + random publishAt window in IST.
 """
 
 import io
 import json
 import os
+import random
 import re
 import sys
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 from google.auth.transport.requests import Request
@@ -25,8 +27,12 @@ COLORING_FOLDER_URL = "https://drive.google.com/drive/folders/1iEta3HJBcEXRJ7yDq
 SKIP_FOLDERS = {"Character_Sheets", "Coloring_Pages", "Compilations"}
 
 PRIVACY_STATUS = os.environ.get("YT_PRIVACY_STATUS", "public")  # public | unlisted | private
+# Random publish window in IST (HH:MM-HH:MM). Leave empty "" to publish immediately.
+PUBLISH_WINDOW_IST = os.environ.get("YT_PUBLISH_WINDOW_IST", "19:30-20:30")
 MADE_FOR_KIDS = True
 CATEGORY_ID = "1"  # 1 = Film & Animation
+
+IST = timezone(timedelta(hours=5, minutes=30))
 
 DRIVE_SCOPES = [
     "https://www.googleapis.com/auth/drive.readonly",
@@ -39,6 +45,34 @@ YT_SCOPES = [
 LOG_FILENAME = "_yt_uploaded_log.json"
 DOWNLOAD_DIR = Path("/tmp/milo_downloads")
 DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+
+
+def compute_random_publish_at(window_str: str) -> str | None:
+    """Return an ISO-8601 UTC publishAt string for a random minute in the IST window."""
+    if not window_str or "-" not in window_str or PRIVACY_STATUS != "public":
+        return None
+    start_s, end_s = [p.strip() for p in window_str.split("-", 1)]
+    sh, sm = map(int, start_s.split(":"))
+    eh, em = map(int, end_s.split(":"))
+
+    now_ist = datetime.now(IST)
+    start_dt = now_ist.replace(hour=sh, minute=sm, second=0, microsecond=0)
+    end_dt = now_ist.replace(hour=eh, minute=em, second=0, microsecond=0)
+    if end_dt <= start_dt:
+        end_dt += timedelta(days=1)
+
+    # If today's window has already passed (with 5-min buffer), schedule for tomorrow's window
+    if now_ist + timedelta(minutes=5) >= end_dt:
+        start_dt += timedelta(days=1)
+        end_dt += timedelta(days=1)
+    elif now_ist + timedelta(minutes=5) > start_dt:
+        start_dt = now_ist + timedelta(minutes=5)
+
+    total_mins = max(1, int((end_dt - start_dt).total_seconds() // 60))
+    chosen_ist = start_dt + timedelta(minutes=random.randint(0, total_mins))
+    chosen_utc = chosen_ist.astimezone(timezone.utc)
+    print(f"  Scheduled random publish time: {chosen_ist.strftime('%Y-%m-%d %I:%M %p IST')}")
+    return chosen_utc.strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
 def get_credentials(refresh_token_env: str, scopes: list[str]) -> Credentials:
@@ -215,8 +249,15 @@ def upload_video_to_youtube(
     title: str,
     description: str,
     tags: list[str],
-    privacy_status: str = PRIVACY_STATUS,
+    publish_at: str | None = None,
 ) -> str:
+    status_obj = {
+        "privacyStatus": "private" if publish_at else PRIVACY_STATUS,
+        "selfDeclaredMadeForKids": MADE_FOR_KIDS,
+    }
+    if publish_at:
+        status_obj["publishAt"] = publish_at
+
     body = {
         "snippet": {
             "title": title[:100],
@@ -226,10 +267,7 @@ def upload_video_to_youtube(
             "defaultLanguage": "en",
             "defaultAudioLanguage": "en",
         },
-        "status": {
-            "privacyStatus": privacy_status,
-            "selfDeclaredMadeForKids": MADE_FOR_KIDS,
-        },
+        "status": status_obj,
         "paidProductPlacementDetails": {
             "hasPaidProductPlacement": False,
         },
@@ -316,6 +354,7 @@ def process_episodes(drive, youtube, log_data: dict) -> bool:
             seo_path = download_drive_file(drive, seo_file["id"], DOWNLOAD_DIR / f"{fname}_seo.txt", seo_file["mimeType"])
             seo_meta = parse_seo_text(seo_path.read_text(encoding="utf-8"))
 
+        publish_at = compute_random_publish_at(PUBLISH_WINDOW_IST)
         main_local = download_drive_file(drive, main_video_file["id"], DOWNLOAD_DIR / main_video_file["name"], main_video_file["mimeType"])
         main_video_id = upload_video_to_youtube(
             youtube,
@@ -323,6 +362,7 @@ def process_episodes(drive, youtube, log_data: dict) -> bool:
             seo_meta["title"],
             seo_meta["description"],
             seo_meta["tags"],
+            publish_at=publish_at,
         )
 
         if thumb_file:
@@ -352,12 +392,14 @@ def process_episodes(drive, youtube, log_data: dict) -> bool:
                 f"Watch the full story here: https://youtu.be/{main_video_id}\n\n"
                 f"Free Coloring Pages: {COLORING_FOLDER_URL}\n#shorts #kidsstory #miloandfriends"
             )
+            short_publish_at = compute_random_publish_at(PUBLISH_WINDOW_IST)
             sid = upload_video_to_youtube(
                 youtube,
                 short_local,
                 sm["title"],
                 short_desc,
                 seo_meta["tags"] + ["shorts"],
+                publish_at=short_publish_at,
             )
             short_ids.append(sid)
 
@@ -383,12 +425,14 @@ def process_compilations(drive, youtube, log_data: dict) -> bool:
             f"Enjoy this cozy Milo & Friends story compilation for kids (ages 2-6)!\n\n"
             f"Free Printable Coloring Pages: {COLORING_FOLDER_URL}"
         )
+        publish_at = compute_random_publish_at(PUBLISH_WINDOW_IST)
         vid = upload_video_to_youtube(
             youtube,
             local_cf,
             title,
             desc,
             ["Milo and Friends", "kids compilation", "bedtime stories for kids"],
+            publish_at=publish_at,
         )
         log_data["uploaded_compilations"][cf["name"]] = vid
         changed = True
